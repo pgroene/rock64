@@ -8,9 +8,9 @@ It dynamically controls a **10 kW Deye Hybrid Inverter** paired with a **30.72 k
 
 ## Dashboard Overview
 
-![EMS Diagnostics & Live Scoring Dashboard](path/to/dashboard-diagnostics.png)
+![EMS Diagnostics & Live Scoring Dashboard](d8dbc05d-4bbb-485f-9a1d-c059cbe9aab7.jpg)
 
-![Battery SoC, Power Flows & Cumulative Bruto Profit Dashboard](path/to/dashboard-charts.png)
+![Battery SoC, Power Flows & Cumulative Bruto Profit Dashboard](832940cf-17d4-409b-bee7-aef1482f0556.jpg)
 
 ---
 
