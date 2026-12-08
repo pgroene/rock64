@@ -90,7 +90,10 @@ This file contains:
         {% set prev = this.state | float(live) %}
         {{ ((0.25 * live) + (0.75 * prev)) | round(0) }}
 
-- sensor:
+- trigger:
+    - trigger: time_pattern
+      seconds: "/15"
+  sensor:
     - name: "Current Power Usage"
       unique_id: current_power_usage
       unit_of_measurement: "W"
@@ -106,19 +109,28 @@ This file contains:
       state_class: measurement
       icon: mdi:scale-balance
       state: >
-        {% set buy = state_attr('sensor.house_energy_management_mode_2_2', 'buy_price') | float(0) %}
-        {% set sell = state_attr('sensor.house_energy_management_mode_2_2', 'sell_price') | float(0) %}
-        {% set pv_kw = state_attr('sensor.house_energy_management_mode_2_2', 'pv_kw') | float(0) %}
-        {% set usage_kw = state_attr('sensor.house_energy_management_mode_2_2', 'usage_kw') | float(0) %}
-        {% set grid_in_kw = state_attr('sensor.house_energy_management_mode_2_2', 'grid_in_kw') | float(0) %}
-        {% set grid_out_kw = state_attr('sensor.house_energy_management_mode_2_2', 'grid_out_kw') | float(0) %}
+        {% set mode_entity = 'sensor.house_energy_management_mode_2_2' if states('sensor.house_energy_management_mode_2_2') not in ['unknown', 'unavailable'] else 'sensor.house_energy_management_mode_2' %}
+        {% set buy = state_attr(mode_entity, 'buy_price') | float(0) %}
+        {% set sell = state_attr(mode_entity, 'sell_price') | float(0) %}
+        {% set pv_kw = state_attr(mode_entity, 'pv_kw') | float(0) %}
+        {% set grid_out_kw = state_attr(mode_entity, 'grid_out_kw') | float(0) %}
+        {% set bat_kw = state_attr(mode_entity, 'bat_kw') | float(0) %}
 
-        {% set no_bat_in = [usage_kw - pv_kw, 0.0] | max %}
-        {% set no_bat_out = [pv_kw - usage_kw, 0.0] | max %}
-        {% set cost_without_bat = (no_bat_in * buy) - (no_bat_out * sell) %}
-        {% set cost_with_bat = (grid_in_kw * buy) - (grid_out_kw * sell) %}
-
-        {{ (cost_without_bat - cost_with_bat) | round(4) }}
+        {% if bat_kw > 0 %}
+          {# Discharging: split between grid export (at sell_price) and house self-use (at buy_price) #}
+          {% set bat_to_grid = [bat_kw, grid_out_kw] | min %}
+          {% set bat_to_home = [bat_kw - bat_to_grid, 0.0] | max %}
+          {{ ((bat_to_home * buy) + (bat_to_grid * sell)) | round(4) }}
+        {% elif bat_kw < 0 %}
+          {# Charging: PV surplus used costs lost export (sell_price); remainder comes from grid (buy_price) #}
+          {% set chg_kw = bat_kw | abs %}
+          {% set pv_avail = [pv_kw - grid_out_kw, 0.0] | max %}
+          {% set from_pv = [chg_kw, pv_avail] | min %}
+          {% set from_grid = [chg_kw - from_pv, 0.0] | max %}
+          {{ (- (from_pv * sell) - (from_grid * buy)) | round(4) }}
+        {% else %}
+          0.0
+        {% endif %}
 
     - name: house energy management mode 2
       unique_id: house_energy_management_mode_2
@@ -144,6 +156,7 @@ This file contains:
       attributes:
         options: "{{ ['CHARGE_GRID', 'SOLAR_CHARGE', 'HOLD_BATTERY', 'SELF_CONSUMPTION', 'DISCHARGE_HOME', 'DISCHARGE_GRID'] }}"
 
+        # --- MASTER DIAGNOSTICS ENGINE (CALCULATED ONCE PER UPDATE) ---
         diagnostics: >-
           {%- set raw_check = (
             states('sensor.inverter_2_pv_power') | float(-100000) +
@@ -160,13 +173,14 @@ This file contains:
             {%- set prev_state = self_entity.state if (self_entity is not none and self_entity.state in valid_states) else 'HOLD_BATTERY' -%}
             {%- set seconds_in_state = ((as_timestamp(now()) - as_timestamp(self_entity.last_changed)) | round(0)) if (self_entity is not none and self_entity.last_changed is not none) else 999 -%}
 
+            {%- set balancing_on = is_state('input_boolean.battery_balancing', 'on') -%}
             {%- set bat_cap = 30.72 -%}
             {%- set inv_max_kw = 10.0 -%}
             {%- set bat_max_kw = (150.0 * 51.2) / 1000.0 -%}
             {%- set eff = 0.95 -%}
             {%- set wear_cost = 0.03 -%}
-            {%- set soc_min = 8.0 -%}
-            {%- set soc_max = 100.0 -%}
+            {%- set soc_min = 10.0 -%}
+            {%- set soc_max = 100.0 if balancing_on else 95.0 -%}
             {%- set vat_rate = 1.21 -%}
 
             {%- set is_2027_rules = now().year >= 2027 -%}
@@ -195,7 +209,8 @@ This file contains:
             {%- set solar_soc_share = (solar_net_surplus_kwh / bat_cap) * 100.0 -%}
             {%- set target_grid_soc = [[soc_max - solar_soc_share, soc_min] | max, soc_max] | min -%}
 
-            {%- set raw_buy = states('sensor.huisje_current_electricity_price') | float(0.0) -%}
+            {%- set price_entity = 'sensor.huisje_current_electricity_price' -%}
+            {%- set raw_buy = states(price_entity) | float(0.0) -%}
             {%- set price_div = 100.0 if raw_buy | abs > 2.0 else 1.0 -%}
             {%- set buy_price = raw_buy / price_div -%}
             {%- set sell_price = (buy_price / vat_rate) - energy_tax_excl - tibber_markup_excl - tibber_sell_fee -%}
@@ -214,12 +229,79 @@ This file contains:
             {%- set price_next_8h = (states('sensor.huisje_price_next_8h') | float(raw_buy)) / price_div -%}
             {%- set future_price_max = [price_next_4h, price_next_6h, price_next_8h] | max -%}
 
-            {%- if now().hour >= 20 and high_tomorrow > 0 -%}
-              {%- set target_peak = [high_tomorrow, future_price_max] | max -%}
-              {%- set min_refill_price = low_tomorrow -%}
+            {# --- MEASURE UNTIL NEXT CHARGE DIP (CYCLE LOOK-AHEAD) --- #}
+            {%- set raw_today_list = state_attr(price_entity, 'today') or state_attr(price_entity, 'raw_today') or state_attr(price_entity, 'prices') or [] -%}
+            {%- set raw_tomorrow_list = state_attr(price_entity, 'tomorrow') or state_attr(price_entity, 'raw_tomorrow') or [] -%}
+            {%- set all_raw_slots = (raw_today_list if raw_today_list is iterable and raw_today_list is not string else []) + (raw_tomorrow_list if raw_tomorrow_list is iterable and raw_tomorrow_list is not string else []) -%}
+
+            {%- set ns_upcoming = namespace(items=[], min_p=999.0, slot_mins=60) -%}
+            {%- set now_ts = as_timestamp(now()) -%}
+            {%- for s in all_raw_slots -%}
+              {%- if s is mapping -%}
+                {%- set st_str = s.get('startsAt') or s.get('start') or s.get('time') -%}
+                {%- set p_val = s.get('total', s.get('price', s.get('value'))) -%}
+                {%- if st_str is not none and p_val is not none -%}
+                  {%- set st_ts = as_timestamp(st_str, 0) -%}
+                  {%- set p_norm = (p_val | float(0.0)) / price_div -%}
+                  {%- if ns_upcoming.items | length == 1 -%}
+                    {%- set diff_m = ((st_ts - ns_upcoming.items[0].ts) / 60.0) | round(0) | int -%}
+                    {%- if diff_m in [15, 30, 60] -%}
+                      {%- set ns_upcoming.slot_mins = diff_m -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                  {%- if st_ts >= (now_ts - (ns_upcoming.slot_mins * 60)) -%}
+                    {%- set lvl = (s.get('level', '') | string | upper) -%}
+                    {%- set ns_upcoming.items = ns_upcoming.items + [{'ts': st_ts, 'p': p_norm, 'lvl': lvl, 'hr': (st_ts | timestamp_custom('%H', true) | int(0))}] -%}
+                    {%- if p_norm < ns_upcoming.min_p -%}
+                      {%- set ns_upcoming.min_p = p_norm -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
+
+            {%- set has_slot_forecast = (ns_upcoming.items | length) >= 2 -%}
+            {%- set dip_price_limit = ns_upcoming.min_p + 0.02 -%}
+            {%- set solar_midday_refill = solar_net_surplus_kwh > 5.0 -%}
+
+            {%- set ns_cycle = namespace(prices=[], dip_found=false, dip_price=ns_upcoming.min_p, left_current_dip=false) -%}
+            {%- for item in ns_upcoming.items -%}
+              {%- set is_dip_slot = (item.p <= dip_price_limit) or (item.lvl in ['CHEAP', 'VERY_CHEAP']) or (solar_midday_refill and item.hr >= 11 and item.hr <= 14) -%}
+              {%- if loop.first and is_dip_slot -%}
+                {%- set ns_cycle.prices = ns_cycle.prices + [item.p] -%}
+              {%- elif not is_dip_slot -%}
+                {%- set ns_cycle.left_current_dip = true -%}
+                {%- if not ns_cycle.dip_found -%}
+                  {%- set ns_cycle.prices = ns_cycle.prices + [item.p] -%}
+                {%- endif -%}
+              {%- elif is_dip_slot and (ns_cycle.left_current_dip or not loop.first) -%}
+                {%- if not ns_cycle.dip_found -%}
+                  {%- set ns_cycle.dip_found = true -%}
+                  {%- set ns_cycle.dip_price = item.p -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
+
+            {%- if has_slot_forecast and (ns_cycle.prices | length) > 0 -%}
+              {%- set cycle_peak = ns_cycle.prices | max -%}
+              {%- set min_refill_price = ns_cycle.dip_price if ns_cycle.dip_found else ([low_today, low_tomorrow] | min) -%}
+              {%- set exportable_kwh = [((soc - (soc_min + 10.0)) / 100.0) * bat_cap, 0.0] | max -%}
+              {%- set slots_per_hour = 60.0 / ns_upcoming.slot_mins -%}
+              {%- set slots_needed = [((exportable_kwh / bat_max_kw) * slots_per_hour) | round(0, 'ceil') | int, 1] | max -%}
+              {%- set sorted_cycle = ns_cycle.prices | sort(reverse=true) -%}
+              {%- set top_slice = sorted_cycle[:slots_needed] -%}
+              {%- set cycle_sell_floor = (top_slice | min) if (top_slice | length) > 0 else cycle_peak -%}
+              {%- set target_peak = cycle_peak -%}
             {%- else -%}
-              {%- set target_peak = [high_today, high_tomorrow] | max -%}
-              {%- set min_refill_price = [low_today, low_tomorrow] | min -%}
+              {%- if now().hour >= 20 and high_tomorrow > 0 -%}
+                {%- set target_peak = [high_tomorrow, future_price_max] | max -%}
+                {%- set min_refill_price = low_tomorrow -%}
+              {%- else -%}
+                {%- set target_peak = [high_today, high_tomorrow] | max -%}
+                {%- set min_refill_price = [low_today, low_tomorrow] | min -%}
+              {%- endif -%}
+              {%- set cycle_peak = target_peak -%}
+              {%- set cycle_sell_floor = [target_peak - 0.015, future_price_max] | max -%}
             {%- endif -%}
 
             {%- set peak_sell_net = (target_peak / vat_rate) - energy_tax_excl - tibber_markup_excl - tibber_sell_fee -%}
@@ -244,7 +326,7 @@ This file contains:
 
             {%- set pv_surplus_kw = [pv_kw - usage_kw, 0.0] | max -%}
             {%- set min_surplus = 0.05 if prev_state == 'SOLAR_CHARGE' else 0.25 -%}
-            {%- set good_sell_price_now = (sell_price >= stored_kwh_value) or (sell_price > refill_cost_per_kwh and price_level in ['EXPENSIVE', 'VERY_EXPENSIVE']) or is_peak_window -%}
+            {%- set good_sell_price_now = (sell_price >= stored_kwh_value) or (buy_price >= cycle_sell_floor and sell_price > refill_cost_per_kwh) -%}
             {%- if pv_surplus_kw <= min_surplus or soc >= soc_max or good_sell_price_now -%}
               {%- set cost_solar_charge = 999.0 -%}
             {%- else -%}
@@ -275,9 +357,9 @@ This file contains:
               {%- set cost_discharge_home = [base_discharge_cost, cost_hold_battery] | min - 0.02 -%}
             {%- endif -%}
 
-            {%- set near_local_peak = (buy_price >= future_price_max * 0.95) or (now().hour >= 17 and buy_price >= target_peak * 0.85) -%}
-            {%- set wait_for_higher_peak = (future_price_max > buy_price + 0.01) and not is_peak_window -%}
-            {%- set can_profitably_sell = sell_price > refill_cost_per_kwh and (is_peak_window or near_local_peak) and not wait_for_higher_peak -%}
+            {%- set near_local_peak = buy_price >= (cycle_sell_floor - 0.002) -%}
+            {%- set wait_for_higher_peak = (cycle_peak > buy_price + 0.015) and (buy_price < cycle_sell_floor) -%}
+            {%- set can_profitably_sell = sell_price > refill_cost_per_kwh and near_local_peak and not wait_for_higher_peak -%}
             {%- if soc <= (soc_min + 12.0) or not can_profitably_sell -%}
               {%- set cost_discharge_grid = 999.0 -%}
             {%- else -%}
@@ -301,6 +383,12 @@ This file contains:
               'next_state': next_state,
               'prev_state': prev_state,
               'seconds_in_state': seconds_in_state,
+              'balancing_on': balancing_on,
+              'soc_max': soc_max,
+              'has_slot_forecast': has_slot_forecast,
+              'cycle_slots_count': ns_cycle.prices | length,
+              'cycle_peak': cycle_peak | round(4),
+              'cycle_sell_floor': cycle_sell_floor | round(4),
               'cost_charge_grid': cost_charge_grid | round(4),
               'cost_solar_charge': cost_solar_charge | round(4),
               'cost_hold_battery': cost_hold_battery | round(4),
@@ -341,13 +429,21 @@ This file contains:
             } }}
           {%- endif -%}
 
-        # Individual Attributes
+        # --- INDIVIDUAL STATE COST ATTRIBUTES ---
         cost_charge_grid: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('cost_charge_grid') }}"
         cost_solar_charge: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('cost_solar_charge') }}"
         cost_hold_battery: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('cost_hold_battery') }}"
         cost_self_consumption: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('cost_self_consumption') }}"
         cost_discharge_home: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('cost_discharge_home') }}"
         cost_discharge_grid: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('cost_discharge_grid') }}"
+
+        # --- INDIVIDUAL INTERMEDIATE VARIABLE ATTRIBUTES ---
+        balancing_on: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('balancing_on') }}"
+        soc_max: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('soc_max') }}"
+        has_slot_forecast: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('has_slot_forecast') }}"
+        cycle_slots_count: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('cycle_slots_count') }}"
+        cycle_peak: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('cycle_peak') }}"
+        cycle_sell_floor: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('cycle_sell_floor') }}"
         buy_price: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('buy_price') }}"
         sell_price: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('sell_price') }}"
         refill_cost_per_kwh: "{% set d = state_attr('sensor.house_energy_management_mode_2_2', 'diagnostics') %}{{ ((d | from_json) if d is string else (d if d is mapping else {})).get('refill_cost_per_kwh') }}"
